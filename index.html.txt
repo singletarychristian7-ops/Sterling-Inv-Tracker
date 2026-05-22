@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>End Cap Inventory</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 0; padding: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px; }
+    .row { margin: 6px 0; }
+    button { padding: 8px 12px; border: 1px solid #ccc; border-radius: 6px; background: #f8f8f8; cursor: pointer; }
+    input[type="number"], input[type="password"], input[type="text"] { padding: 6px; border: 1px solid #ccc; border-radius: 6px; }
+    .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  </style>
+  <script type="module">
+    import { createClient } from '[esm.sh](https://esm.sh/@supabase/supabase-js@2)';
+
+        const SUPABASE_URL = '[iygtovocdhouzzsmxxem.supabase.co/rest/v1/](https://iygtovocdhouzzsmxxem.supabase.co/rest/v1/)';
+    const SUPABASE_ANON_KEY = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml5Z3Rvdm9jZGhvdXp6c214eGVtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk0ODE4NTksImV4cCI6MjA5NTA1Nzg1OX0.llDBy5j6vheQvFK7sqGwixLRwZOzuRPGh8gNTqNbfkc'';
+
+    const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    let pagePin = localStorage.getItem('inv_pin') || '';
+    function setPin(p) { pagePin = p; localStorage.setItem('inv_pin', p); render(); }
+
+    async function fetchItems() {
+      const { data, error } = await supabase
+        .from('inventory_items')
+        .select('id,label,caps_per_container,containers,updated_at')
+        .order('label', { ascending: true });
+      if (error) throw error;
+      return data || [];
+    }
+
+    async function updateContainers(id, nextContainers) {
+      nextContainers = Math.max(0, Math.floor(Number(nextContainers) || 0));
+      const { error } = await supabase
+        .from('inventory_items')
+        .update({ containers: nextContainers, updated_at: new Date().toISOString() })
+        .eq('id', id);
+      if (error) throw error;
+    }
+
+    async function initRealtime(onChange) {
+      // Auto-refresh UI on any row insert/update/delete
+      const channel = supabase
+        .channel('inv-changes')
+        .on('postgres_changes',
+          { event: '*', schema: 'public', table: 'inventory_items' },
+          () => onChange())
+        .subscribe();
+      return channel;
+    }
+
+    let state = { items: [], totalCaps: 0, lastUpdated: '' };
+    let loading = true;
+    let err = '';
+
+    async function load() {
+      loading = true; err = '';
+      try {
+        state.items = await fetchItems();
+        const totals = state.items.map(i => i.containers * i.caps_per_container);
+        state.totalCaps = totals.reduce((a, b) => a + b, 0);
+        const latest = state.items.reduce((m, i) => Math.max(m, new Date(i.updated_at || 0).getTime()), 0);
+        state.lastUpdated = latest ? new Date(latest).toLocaleString() : '—';
+      } catch (e) {
+        err = e.message || String(e);
+      } finally {
+        loading = false;
+        render();
+      }
+    }
+
+    function render() {
+      const root = document.getElementById('root');
+      if (loading) { root.innerHTML = '<p>Loading…</p>'; return; }
+      if (err) { root.innerHTML = '<p style="color:#a00;">Error: ' + err + '</p>'; return; }
+
+      const pinOk = pagePin && pagePin.length >= 4;
+
+      const cards = state.items.map(i => {
+        const caps = i.containers * i.caps_per_container;
+        return `
+          <section class="card">
+            <h3 style="margin: 0; font-size: 18px;">${i.label}</h3>
+            <div class="row" style="color:#666;">Caps/container: <b>${i.caps_per_container}</b></div>
+            <div class="row">Containers in stock: <b>${i.containers}</b></div>
+            <div class="row">Total caps: <b>${caps}</b></div>
+            <div class="row">
+              <button ${!pinOk ? 'disabled' : ''} data-act="dec" data-id="${i.id}">−1</button>
+              <button ${!pinOk ? 'disabled' : ''} data-act="inc" data-id="${i.id}" style="margin-left:8px;">+1</button>
+            </div>
+            <div class="row">
+              <input ${!pinOk ? 'disabled' : ''} type="number" min="0" value="${i.containers}" data-input="${i.id}" style="width:100px;" />
+              <button ${!pinOk ? 'disabled' : ''} data-act="set" data-id="${i.id}">Set exact</button>
+            </div>
+          </section>
+        `;
+      }).join('');
+
+      root.innerHTML = `
+        <div class="toolbar">
+          <strong>End Cap Inventory</strong>
+          <span>Total caps: <b>${state.totalCaps}</b></span>
+          <span>Last updated: ${state.lastUpdated}</span>
+          <span style="margin-left:auto;"></span>
+          <input type="password" placeholder="Enter 4+ digit PIN" value="${pagePin || ''}" id="pin" style="width:160px;" />
+          <button id="savePin">Set PIN</button>
+          <button id="refresh">Refresh</button>
+        </div>
+        <div class="grid">${cards}</div>
+      `;
+
+      document.getElementById('savePin').onclick = () => {
+        const val = (document.getElementById('pin') as HTMLInputElement).value.trim();
+        setPin(val);
+      };
+      document.getElementById('refresh').onclick = () => load();
+
+      root.querySelectorAll('button[data-act]').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          const act = (e.currentTarget as HTMLElement).getAttribute('data-act');
+          const id = (e.currentTarget as HTMLElement).getAttribute('data-id');
+          const item = state.items.find(x => x.id === id);
+          if (!item) return;
+
+          try {
+            if (act === 'inc') await updateContainers(id, item.containers + 1);
+            if (act === 'dec') await updateContainers(id, Math.max(0, item.containers - 1));
+            if (act === 'set') {
+              const inp = document.querySelector(`[data-input="${id}"]`) as HTMLInputElement;
+              await updateContainers(id, Number(inp.value));
+            }
+          } catch (e) {
+            alert('Update failed: ' + (e.message || e));
+          }
+        });
+      });
+    }
+
+    window.addEventListener('load', async () => {
+      await load();
+      await initRealtime(() => load());
+    });
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>
